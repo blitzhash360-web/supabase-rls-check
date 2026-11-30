@@ -117,6 +117,7 @@ function findPolicies(sql) {
     const forDelete = /\bFOR\s+DELETE\b/i.test(body);
     const toPublic = /\bTO\s+(public|anon|authenticated)\b/i.test(body);
     policies.push({
+      index: m.index,
       name,
       table,
       body,
@@ -211,80 +212,142 @@ function severityRank(s) {
   return { critical: 0, high: 1, medium: 2, low: 3, info: 4 }[s] ?? 9;
 }
 
+function findWithIndex(re, sql, map) {
+  const out = [];
+  let m;
+  re.lastIndex = 0;
+  while ((m = re.exec(sql))) out.push({ index: m.index, ...map(m) });
+  return out;
+}
+
+const RE_CREATE_TABLE = /\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?((?:"?[\w$]+"?\.)?"?[\w$]+"?)/gi;
+const RE_RLS = /\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?((?:"?[\w$]+"?\.)?"?[\w$]+"?)\s+(ENABLE|DISABLE)\s+ROW\s+LEVEL\s+SECURITY\b/gi;
+const RE_DROP_POLICY = /\bDROP\s+POLICY\s+(?:IF\s+EXISTS\s+)?("(?:[^"]+)"|[\w$]+)\s+ON\s+((?:"?[\w$]+"?\.)?"?[\w$]+"?)/gi;
+const RE_DROP_TABLE = /\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?((?:"?[\w$]+"?\.)?"?[\w$]+"?)/gi;
+
+function shortName(t) {
+  return t.includes(".") ? t.split(".").pop() : t;
+}
+
+function sameTable(a, b) {
+  if (a === b) return true;
+  const sa = shortName(a);
+  const sb = shortName(b);
+  if (sa !== sb) return false;
+  // "notes" matches "public.notes"; "a.notes" does not match "b.notes"
+  return !a.includes(".") || !b.includes(".");
+}
+
+/**
+ * Scan several SQL files as one ordered migration history (files in the order given;
+ * statements in file order). A table created in one migration and secured in a later
+ * one is treated as secured; a USING (true) policy dropped later is no longer reported.
+ * @param {{sql: string, label: string}[]} files
+ */
+function scanSqlFiles(files) {
+  const findings = [];
+  const tables = [];
+  const created = []; // { table, label, order }
+  const rlsEvents = []; // { table, enable, order }
+  const policies = []; // policy objects + { label, order }
+  const policyDrops = []; // { name, table, order }
+  const tableDrops = []; // { table, order }
+  const allEnabled = new Set();
+
+  files.forEach(({ sql, label }, fi) => {
+    const base = fi * 1e9;
+    for (const c of findWithIndex(RE_CREATE_TABLE, sql, (m) => ({ table: cleanIdent(m[1]) }))) {
+      tables.push(c.table);
+      created.push({ table: c.table, label, order: base + c.index });
+    }
+    for (const r of findWithIndex(RE_RLS, sql, (m) => ({ table: cleanIdent(m[1]), enable: /enable/i.test(m[2]) }))) {
+      rlsEvents.push({ table: r.table, enable: r.enable, order: base + r.index });
+      if (r.enable) allEnabled.add(r.table);
+    }
+    for (const p of findPolicies(sql)) policies.push({ ...p, label, order: base + p.index });
+    for (const d of findWithIndex(RE_DROP_POLICY, sql, (m) => ({ name: cleanIdent(m[1]), table: cleanIdent(m[2]) }))) {
+      policyDrops.push({ name: d.name, table: d.table, order: base + d.index });
+    }
+    for (const d of findWithIndex(RE_DROP_TABLE, sql, (m) => ({ table: cleanIdent(m[1]) }))) {
+      tableDrops.push({ table: d.table, order: base + d.index });
+    }
+    for (const b of findPublicBuckets(sql)) {
+      findings.push({
+        severity: "high",
+        check: "public_storage_bucket",
+        source: label,
+        message: `Public storage bucket detected (${b.kind})`,
+        snippet: b.snippet,
+        hint: "Keep buckets private and serve files through signed URLs, or restrict with storage RLS policies.",
+      });
+    }
+  });
+
+  const reported = new Set();
+  for (const c of created) {
+    const t = c.table;
+    // Skip storage/auth system schemas if fully qualified
+    if (t.startsWith("auth.") || t.startsWith("storage.") || t.startsWith("realtime.")) continue;
+    // Later created again (after a drop)? judge from the last create.
+    const lastCreate = created.filter((x) => sameTable(x.table, t)).reduce((a, b) => (b.order > a.order ? b : a));
+    if (lastCreate !== c) continue;
+    if (tableDrops.some((d) => sameTable(d.table, t) && d.order > c.order)) continue;
+    const events = rlsEvents.filter((e) => sameTable(e.table, t) && e.order > c.order).sort((a, b) => a.order - b.order);
+    const last = events[events.length - 1];
+    if (last && last.enable) continue;
+    const key = shortName(t);
+    if (reported.has(key)) continue;
+    reported.add(key);
+    const isDisabled = Boolean(last && !last.enable);
+    findings.push({
+      severity: "critical",
+      check: "rls_disabled",
+      table: t,
+      source: c.label,
+      message: isDisabled
+        ? `Table "${t}" has RLS explicitly DISABLED`
+        : `Table "${t}" is created but RLS is never enabled`,
+      hint: `Run: alter table ${t} enable row level security; then add policies that check auth.uid().`,
+    });
+  }
+
+  for (const p of policies) {
+    if (!(p.usingTrue || p.checkTrue)) continue;
+    if (policyDrops.some((d) => d.name === p.name && sameTable(d.table, p.table) && d.order > p.order)) continue;
+    if (tableDrops.some((d) => sameTable(d.table, p.table) && d.order > p.order)) continue;
+    const parts = [];
+    if (p.usingTrue) parts.push("USING (true)");
+    if (p.checkTrue) parts.push("WITH CHECK (true)");
+    const open =
+      p.forAll ||
+      (p.forSelect && p.usingTrue) ||
+      (p.forInsert && p.checkTrue) ||
+      (p.forUpdate && (p.usingTrue || p.checkTrue)) ||
+      (p.forDelete && p.usingTrue);
+    findings.push({
+      severity: open || p.forAll ? "critical" : "high",
+      check: "using_true",
+      table: p.table,
+      policy: p.name,
+      source: p.label,
+      message: `Policy "${p.name}" on "${p.table}" uses ${parts.join(" and ")} — anyone who can hit the API can read/write matching rows`,
+      hint: "Rewrite the policy to compare a column to auth.uid() (or your tenant id). Deny by default.",
+    });
+  }
+
+  return {
+    findings,
+    tables,
+    enabled: [...allEnabled],
+    policies: policies.map(({ label, order, index, ...rest }) => rest),
+  };
+}
+
 /**
  * Scan SQL text and produce findings.
  */
 function scanSql(sql, sourceLabel) {
-  const findings = [];
-  const tables = findCreateTables(sql);
-  const enabled = findRlsEnabled(sql);
-  const disabled = findRlsDisabled(sql);
-  const policies = findPolicies(sql);
-
-  for (const t of tables) {
-    // Skip storage/auth system schemas if fully qualified
-    if (t.startsWith("auth.") || t.startsWith("storage.") || t.startsWith("realtime.")) {
-      continue;
-    }
-    const short = t.includes(".") ? t.split(".").pop() : t;
-    const isEnabled =
-      enabled.has(t) ||
-      enabled.has(short) ||
-      [...enabled].some((e) => e.endsWith(`.${short}`) || e === short);
-    const isDisabled =
-      disabled.has(t) ||
-      disabled.has(short) ||
-      [...disabled].some((e) => e.endsWith(`.${short}`) || e === short);
-
-    if (isDisabled || !isEnabled) {
-      findings.push({
-        severity: "critical",
-        check: "rls_disabled",
-        table: t,
-        source: sourceLabel,
-        message: isDisabled
-          ? `Table "${t}" has RLS explicitly DISABLED`
-          : `Table "${t}" is created but RLS is never enabled`,
-        hint: `Run: alter table ${t} enable row level security; then add policies that check auth.uid().`,
-      });
-    }
-  }
-
-  for (const p of policies) {
-    if (p.usingTrue || p.checkTrue) {
-      const parts = [];
-      if (p.usingTrue) parts.push("USING (true)");
-      if (p.checkTrue) parts.push("WITH CHECK (true)");
-      const open =
-        p.forAll ||
-        (p.forSelect && p.usingTrue) ||
-        (p.forInsert && p.checkTrue) ||
-        (p.forUpdate && (p.usingTrue || p.checkTrue)) ||
-        (p.forDelete && p.usingTrue);
-      findings.push({
-        severity: open || p.forAll ? "critical" : "high",
-        check: "using_true",
-        table: p.table,
-        policy: p.name,
-        source: sourceLabel,
-        message: `Policy "${p.name}" on "${p.table}" uses ${parts.join(" and ")} — anyone who can hit the API can read/write matching rows`,
-        hint: "Rewrite the policy to compare a column to auth.uid() (or your tenant id). Deny by default.",
-      });
-    }
-  }
-
-  for (const b of findPublicBuckets(sql)) {
-    findings.push({
-      severity: "high",
-      check: "public_storage_bucket",
-      source: sourceLabel,
-      message: `Public storage bucket detected (${b.kind})`,
-      snippet: b.snippet,
-      hint: "Keep buckets private and serve files through signed URLs, or restrict with storage RLS policies.",
-    });
-  }
-
-  return { findings, tables, enabled: [...enabled], policies };
+  return scanSqlFiles([{ sql, label: sourceLabel }]);
 }
 
 function scanFrontendFile(filePath) {
@@ -321,13 +384,18 @@ function scan(options = {}) {
       files.push(target);
     }
     for (const f of files) {
+      if (meta.sqlFiles.includes(f)) continue;
       meta.sqlFiles.push(f);
-      const sql = fs.readFileSync(f, "utf8");
-      const rel = path.relative(cwd, f) || f;
-      const result = scanSql(sql, rel);
-      meta.tables.push(...result.tables);
-      allFindings.push(...result.findings);
     }
+  }
+  if (meta.sqlFiles.length) {
+    // One ordered history: migration files are named so that path order is apply order.
+    const ordered = [...meta.sqlFiles].sort();
+    const result = scanSqlFiles(
+      ordered.map((f) => ({ sql: fs.readFileSync(f, "utf8"), label: path.relative(cwd, f) || f }))
+    );
+    meta.tables.push(...result.tables);
+    allFindings.push(...result.findings);
   }
 
   for (const target of frontendTargets) {
@@ -378,6 +446,7 @@ function scan(options = {}) {
 
 module.exports = {
   scan,
+  scanSqlFiles,
   scanSql,
   findPolicies,
   findCreateTables,

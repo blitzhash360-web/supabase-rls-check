@@ -1,0 +1,9 @@
+---
+description: supabase-rls-check — how an agent integrates it end to end, or works on this repo
+alwaysApply: true
+---
+
+Read and follow AGENTS.md at the repo root (@AGENTS.md). It holds the full procedure.
+
+- Integrating supabase-rls-check into a project: do every numbered step of the integration procedure in AGENTS.md and tick its Definition of done. Do not stop after one run: explain findings, fix in new migrations with consent, add the CI gate at a level that passes today.
+- Working on this repo: `npm test && node bin/supabase-rls-check.js --demo`.

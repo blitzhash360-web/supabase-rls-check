@@ -11,6 +11,14 @@
 ![supabase-rls-check demo output](docs/screenshot.png)
 <sub>Real output of `npx github:blitzhash360-web/supabase-rls-check --demo`, which scans the example schema in [fixtures/](fixtures).</sub>
 
+## Using an AI coding agent? Paste this prompt
+
+```text
+Set up https://github.com/blitzhash360-web/supabase-rls-check in this project (check, fixes in new migrations with my OK, CI gate) by following its AGENTS.md completely (every step, not just the install), then run the verification steps and tell me the results.
+```
+
+Works with Cursor, Claude Code, Codex, Copilot, Windsurf and other agents that read [`AGENTS.md`](AGENTS.md), which holds the full step-by-step procedure, a Definition of done and rollback steps.
+
 ## Quick start (3 steps)
 
 You need [Node.js 18 or newer](https://nodejs.org). Nothing else.
@@ -36,6 +44,8 @@ No account. No network call to your project. Never paste a **service-role** key 
 | `USING (true)` / `WITH CHECK (true)` policies | critical | RLS is "on" but every row is still public to whoever can call the API |
 | `storage.buckets` marked `public = true` | high | Anyone with the URL can download the files |
 | `service_role` JWT or `NEXT_PUBLIC_*SERVICE_ROLE*` in frontend / `.env*` | critical | The service role bypasses RLS entirely — it must never ship to the browser |
+
+All `--sql` files are read as one migration history in file-name order, so a table secured or a policy dropped in a later migration counts as fixed. Fix problems with a new migration; never edit one that already ran.
 
 ## Why this matters (plain English)
 

@@ -1,0 +1,8 @@
+# supabase-rls-check
+
+> Offline, zero-dependency Node CLI that reads Supabase SQL migrations or a dump and flags tables without RLS, USING (true) policies, public storage buckets, and service-role keys in frontend files or .env. Never connects to the database.
+
+An AI agent asked to set this up should follow AGENTS.md completely: detect SQL/frontend folders, run `npx -y github:blitzhash360-web/supabase-rls-check --sql supabase/migrations --frontend src`, fix findings in new migrations with consent, add the CI gate at a level that passes today, verify, report.
+
+- [AGENTS.md](https://github.com/blitzhash360-web/supabase-rls-check/blob/main/AGENTS.md): full procedure, Definition of done, rollback
+- [README.md](https://github.com/blitzhash360-web/supabase-rls-check/blob/main/README.md): checks and options
