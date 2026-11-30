@@ -1,6 +1,6 @@
 {
   "name": "supabase-rls-check",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Offline Supabase RLS security checker for SQL dumps, migrations, and frontend bundles. Flags RLS-off tables, USING (true) policies, public storage buckets, and service-role leaks.",
   "bin": {
     "supabase-rls-check": "./bin/supabase-rls-check.js"
